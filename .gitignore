@@ -1,0 +1,29 @@
+# Node / Vite
+node_modules/
+dist/
+*.log
+
+# Rust / Tauri
+target/
+
+# Firmware build artifacts
+firmware/*/build/
+*.uf2
+*.elf
+*.bin
+*.hex
+*.map
+*.o
+
+# Python
+__pycache__/
+*.py[cod]
+
+# Environment files
+.env
+.env.local
+.env.*.local
+
+# OS / Editor
+.DS_Store
+Thumbs.db

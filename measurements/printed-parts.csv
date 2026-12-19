@@ -1,0 +1,62 @@
+file,property,value
+simulation_si,pendulum_length_m,0.13018591856
+simulation_si,pendulum_com_length_m,0.03307595712
+simulation_si,pendulum_inertia_per_mass_m2,0.00657506550986
+simulation_si,wheel_outer_radius_m,0.07
+simulation_si,wheel_inner_radius_m,0.065
+simulation_si,wheel_inertia_per_mass_m2,0.00326499110201
+paye 2.stl,triangles,100408
+paye 2.stl,height_mm,250.27277374
+paye 2.stl,width_mm,53.99989319
+paye 2.stl,depth_mm,43.07632828
+paye 2.stl,volume_cm3,145.604967
+paye 2.stl,surface_cm2,303.92641358
+paye 2.stl,centroid_xyz_mm,"[-52.10267156, 5.00152293, -33.07549772]"
+paye 2.stl,centroid_inertia_per_mass_mm2,"[[5481.04657032, -0.00424334, 39.20400711], [-0.00424334, 5386.0883404, 0.06788337], [39.20400711, 0.06788337, 159.10586589]]"
+paye 2.stl,pivot_spacing_mm,130.18591856
+paye 2.stl,pivot_bore_diameter_mm,10.0
+paye 2.stl,motor_bore_diameter_mm,24.0
+paye 2.stl,beam_thickness_mm,17.0
+paye 2.stl,pivot_to_top_mm,157.18580586
+paye 2.stl,pivot_to_bottom_mm,93.08696788
+paye 2.stl,pin_spacing_mm,74.31308514
+paye 2.stl,pin_diameter_mm,10.0
+paye 2.stl,pivot_yz_mm,"[5.17592906, -4.1e-07]"
+paye 2.stl,motor_yz_mm,"[5.00357469, -130.18580488]"
+paye 2.stl,com_from_pivot_mm,33.07595712
+paye 2.stl,inertia_per_mass_mm2,6575.06550986
+ring.stl,triangles,155970
+ring.stl,height_mm,139.99999619
+ring.stl,width_mm,140.0
+ring.stl,depth_mm,20.0
+ring.stl,volume_cm3,70.35121633
+ring.stl,surface_cm2,343.53755344
+ring.stl,centroid_xyz_mm,"[-76.0269339, 5.16085043, -130.22651987]"
+ring.stl,centroid_inertia_per_mass_mm2,"[[3264.99110201, 7.5e-07, -1.378e-05], [7.5e-07, 1665.96805005, 5.592e-05], [-1.378e-05, 5.592e-05, 1665.96807709]]"
+ring.stl,outer_radius_mm,70.0
+ring.stl,rim_inner_radius_mm,65.0
+ring.stl,rim_width_mm,5.0
+ring.stl,hub_radius_mm,16.0
+ring.stl,shaft_diameter_mm,4.0
+ring.stl,hub_recess_diameter_mm,24.65
+ring.stl,spoke_count,5
+ring.stl,spoke_thickness_mm,9.0
+ring.stl,inertia_per_mass_mm2,3264.99110201
+ring.stl,axis_yz_mm,"[5.1608515, -130.2265214]"
+link sensor.stl,triangles,200628
+link sensor.stl,height_mm,99.66064072
+link sensor.stl,width_mm,44.14545441
+link sensor.stl,depth_mm,74.1091671
+link sensor.stl,volume_cm3,112.40579356
+link sensor.stl,surface_cm2,270.73050396
+link sensor.stl,centroid_xyz_mm,"[5.71683788, 4.92971607, -22.97531636]"
+link sensor.stl,centroid_inertia_per_mass_mm2,"[[597.17667877, -0.34851791, 31.53622131], [-0.34851791, 792.25843272, -4.61895498], [31.53622131, -4.61895498, 556.20553037]]"
+link sensor.stl,shaft_diameter_mm,10.0
+link sensor.stl,bearing_seat_diameter_mm,30.0
+link sensor.stl,mounting_hole_count,4
+link sensor.stl,mounting_hole_diameter_mm,10.0
+link sensor.stl,mounting_pitch_yz_mm,"[21.69961896, 25.54355158]"
+link sensor.stl,sensor_hole_count,4
+link sensor.stl,sensor_hole_diameter_mm,4.0
+link sensor.stl,sensor_pitch_yz_mm,"[16.29198237, 16.20248403]"
+link sensor.stl,axis_yz_mm,"[5.17592932, -7e-08]"

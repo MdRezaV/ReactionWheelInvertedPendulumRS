@@ -1,0 +1,42 @@
+[package]
+name = "reaction-wheel-inverted-pendulum"
+version = "0.1.0"
+description = "Reaction Wheel Inverted Pendulum Control Lab"
+authors = ["ed"]
+edition = "2021"
+
+[lib]
+name = "reaction_wheel_inverted_pendulum_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+nalgebra = "0.33"
+rand = "0.8"
+uuid = { version = "1", features = ["v4"] }
+thiserror = "2"
+rayon = "1.10"
+serialport = "4"
+
+# Dev builds are only used locally, so keep them small: no incremental cache,
+# line tables only, and no debug info for dependencies. This keeps target/debug
+# from growing into many gigabytes.
+[profile.dev]
+incremental = false
+debug = "line-tables-only"
+strip = "debuginfo"
+
+[profile.dev.package."*"]
+debug = 0
+strip = "symbols"
+
+# Keep matrix operations in the real-time loop affordable under `tauri dev`.
+# Restrict optimization to the lab so dependencies keep their fast dev builds.
+[profile.dev.package.reaction-wheel-inverted-pendulum]
+opt-level = 1
