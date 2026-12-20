@@ -118,12 +118,13 @@ fn main() {
     reader.read_line(&mut line).unwrap();
     assert_eq!(line.trim(), "PONG", "expected PONG, got {line}");
 
-    let log_path = "/home/ed/.gemini/antigravity/brain/4f0c482c-1812-46c5-bd11-4ace4221d46e/scratch/hil_run.csv";
-    let mut log = File::create(log_path).unwrap();
+    let log_path = std::env::temp_dir().join(format!("hil_run_{}.csv", std::process::id()));
+    let mut log = File::create_new(&log_path).unwrap();
     writeln!(log, "t,raw_deg,theta_deg,theta_dot,phi_dot,ctrl_v,comp_v,permille,theta_hat_deg,theta_dot_hat,bias_deg,falling,in_upright").unwrap();
 
     let start = Instant::now();
     let mut last_sample = Instant::now();
+    let mut last_dt = cfg.simulation.time_step;
     let mut prev_theta: Option<f64> = None;
     let mut windup_rad: f64 = 0.0;
     let mut tracker = KinematicTracker::default();
@@ -160,18 +161,11 @@ fn main() {
         } else {
             theta_cur
         };
-        let phi_dot_fb = if in_upright {
-            config.wheel * phi_dot_est
-        } else if matches!(mode, ControlMode::SwingUpLqr) && theta_cur.abs() < 0.85 {
-            phi_dot_est
-        } else {
-            0.0
-        };
-
         let mut v = if estimate.is_none() {
             0.0
         } else {
-            ctrl.compute_voltage(theta_ctrl, rate, phi_dot_fb, 0.0).clamp(-max_v, max_v)
+            ctrl.compute_hil_voltage(theta_ctrl, rate, phi_dot_est, in_upright, last_dt)
+                .clamp(-max_v, max_v)
         };
         if disturb && in_upright {
             let t_now = start.elapsed().as_secs_f64();
@@ -192,8 +186,7 @@ fn main() {
         let smooth_v = if in_upright {
             v
         } else {
-            let dt_slew = last_sample.elapsed().as_secs_f64().clamp(0.001, 0.05);
-            let max_step = 400.0 * dt_slew;
+            let max_step = 400.0 * last_dt.clamp(0.001, 0.05);
             prev_comp_v + (v - prev_comp_v).clamp(-max_step, max_step)
         };
         prev_comp_v = smooth_v;
@@ -206,15 +199,25 @@ fn main() {
 
         line.clear();
         if reader.read_line(&mut line).unwrap_or(0) == 0 {
-            continue;
+            eprintln!("Stopping test after missing Pico response");
+            break;
         }
         let Some((raw_angle, status, applied_permille, _, _)) = parse_hil_line(line.trim()) else {
-            continue;
+            eprintln!("Stopping test after invalid Pico response");
+            break;
         };
 
         let now = Instant::now();
         let dt = (now - last_sample).as_secs_f64().max(1e-4);
+        if raw_angle >= 4096 || dt > 0.020 || status & 0x20 == 0 {
+            eprintln!(
+                "Stopping test with invalid or stale encoder sample at t={:.3}s",
+                start.elapsed().as_secs_f64()
+            );
+            break;
+        }
         last_sample = now;
+        last_dt = dt;
 
         let (theta, _) = cal.map_raw(raw_angle);
         if let Some(pt) = prev_theta {
@@ -224,7 +227,6 @@ fn main() {
         let (_, kin_vel, _) = tracker.update(theta, dt);
         theta_dot_filt = kin_vel;
 
-        let healthy = (status & (1 << 5)) != 0;
         let applied_signed = (applied_permille as f64 / 1000.0) * max_v;
         let applied_logical = if cfg.hil_invert_motor { -applied_signed } else { applied_signed };
 
@@ -235,20 +237,14 @@ fn main() {
         let reaction = previous_reaction * config.motor;
         let gravity = eff.gravity_coeff * config.gravity;
 
-        if healthy {
-            let r_prev = estimate.map_or(theta_dot_filt, |(_, r)| r);
-            estimate = Some(upright.update(
-                theta,
-                theta_dot_filt,
-                dt,
-                gravity / inertia,
-                (reaction - eff.b * r_prev) / inertia,
-            ));
-        } else {
-            println!("UNHEALTHY status=0x{status:02X} raw={raw_angle} at t={:.3}s", start.elapsed().as_secs_f64());
-            estimate = None;
-            upright = Default::default();
-        }
+        let r_prev = estimate.map_or(theta_dot_filt, |(_, r)| r);
+        estimate = Some(upright.update(
+            theta,
+            theta_dot_filt,
+            dt,
+            gravity / inertia,
+            (reaction - eff.b * r_prev) / inertia,
+        ));
 
         previous_reaction = eff.b_w_eff * phi_dot_est - 2.0 * tau_m;
         phi_dot_est = (phi_dot_est + phi_ddot * dt).clamp(-35.0, 35.0);
@@ -306,8 +302,9 @@ fn main() {
     let _ = port.write_all(b"stop\n");
     let _ = port.flush();
     println!(
-        "Done! min |theta| = {min_abs_deg:.2} deg, first_upright = {:.2} s, upright_total = {upright_time:.2} s, max_streak = {max_consec_upright:.2} s -> {log_path}",
-        first_upright_s.unwrap_or(-1.0)
+        "Done! min |theta| = {min_abs_deg:.2} deg, first_upright = {:.2} s, upright_total = {upright_time:.2} s, max_streak = {max_consec_upright:.2} s -> {}",
+        first_upright_s.unwrap_or(-1.0),
+        log_path.display()
     );
 }
 

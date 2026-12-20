@@ -1250,6 +1250,8 @@ fn run_hil_loop(
     let mut last_delta: Option<(f64, f64)> = None;
     let mut windup_rad: f64 = 0.0;
     let mut prev_motor_enabled = false;
+    let mut pfl_active = false;
+    let mut sensor_valid = false;
     let mut theta_eq: f64 = 0.0;
     let mut prev_comp_v: f64 = 0.0;
     let mut rest_time = 0.;
@@ -1361,6 +1363,12 @@ fn run_hil_loop(
             let eff_plant = crate::plant::effective_plant(rt.sim.params());
             let max_v = rt.sim.params().max_voltage.max(1.0);
             let mode = rt.ctrl.mode();
+            let pfl = motor_enabled && rt.ctrl.uses_pfl();
+            if pfl && !pfl_active {
+                rt.ctrl.reset_active();
+                sensor_valid = false;
+            }
+            pfl_active = pfl;
             let uses_observer = matches!(
                 mode,
                 ControlMode::Lqr | ControlMode::SwingUpLqr | ControlMode::Deadband
@@ -1433,16 +1441,16 @@ fn run_hil_loop(
             } else {
                 theta_cur
             };
-            let phi_dot_fb = if mode == ControlMode::Deadband {
-                phi_dot_est
-            } else if in_upright {
-                (if uses_observer { config.wheel } else { 0.45 }) * phi_dot_est
-            } else if mode == ControlMode::SwingUpLqr && theta_cur.abs() < 0.85 {
-                phi_dot_est
-            } else {
+            // A missing angle must stop a startup pulse immediately, even in
+            // swing modes that do not use the upright observer.
+            let missing_pfl_sample = pfl
+                && (!sensor_valid
+                    || prev_theta.is_none()
+                    || last_sample_time.elapsed() > Duration::from_millis(20));
+            let mut v = if missing_pfl_sample {
+                prev_comp_v = 0.0;
                 0.0
-            };
-            let mut v = if !motor_enabled
+            } else if !motor_enabled
                 || mode == ControlMode::None
                 || (uses_observer && estimate.is_none())
             {
@@ -1451,18 +1459,12 @@ fn run_hil_loop(
                 manual_v.clamp(-max_v, max_v)
             } else {
                 rt.ctrl
-                    .compute_voltage(theta_ctrl, rate, phi_dot_fb, 0.0)
+                    .compute_hil_voltage(theta_ctrl, rate, phi_dot_est, in_upright, last_dt)
                     .clamp(-max_v, max_v)
             };
-            let is_swingup = matches!(
-                mode,
-                ControlMode::EnergySwingUp
-                    | ControlMode::SwingUp
-                    | ControlMode::SwingUpLqr
-                    | ControlMode::SwingUpPid
-            );
             if motor_enabled
-                && is_swingup
+                && rt.ctrl.is_swing_up()
+                && !missing_pfl_sample
                 && windup_deg.abs() > 190.0
                 && windup_rad * prev_theta_dot > 0.0
             {
@@ -1521,6 +1523,7 @@ fn run_hil_loop(
         }
 
         line_buf.clear();
+        sensor_valid = false;
         match reader.read_line(&mut line_buf) {
             Ok(n) if n > 0 => {
                 let trimmed = line_buf.trim();
@@ -1622,6 +1625,7 @@ fn run_hil_loop(
                     // The newly acknowledged command acts over the NEXT sample interval.
                     let inertia = eff_plant.m11 - eff_plant.m12;
                     let healthy = md && inertia > 0.0;
+                    sensor_valid = healthy && dt <= 0.020;
 
                     // Feed passive velocity-based equilibrium & 360-deg calibration estimator
                     let (
@@ -2029,6 +2033,79 @@ fn run_hil_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::controller::ControllerManager;
+    use crate::models::{ControlParameters, SwingUpMethod};
+    use crate::settings::printed_simulation;
+
+    fn pfl_controller(mode: ControlMode) -> ControllerManager {
+        let control = ControlParameters {
+            swing_up_method: SwingUpMethod::Pfl,
+            ..Default::default()
+        };
+        let mut controller = ControllerManager::new(printed_simulation(), control);
+        controller.set_mode(mode);
+        controller
+    }
+
+    #[test]
+    fn pfl_startup_uses_elapsed_time_and_respects_wheel_limit() {
+        for dt in [0.002, 0.004] {
+            let mut ctrl = pfl_controller(ControlMode::SwingUpLqr);
+            let limit = ctrl.control_params().swing_up_max_wheel_speed;
+            // The wheel estimate passes 40% of its limit before the arm moves.
+            for _ in 0..(0.100 / dt) as usize {
+                assert_eq!(ctrl.compute_hil_voltage(PI, 0., 18., false, dt), 12.);
+            }
+            for _ in 0..(0.080 / dt) as usize {
+                ctrl.compute_hil_voltage(PI, 0., 0., false, dt);
+            }
+            assert_eq!(ctrl.compute_hil_voltage(PI, 0., 0., false, dt), -12.);
+            ctrl.reset_active();
+            assert_eq!(ctrl.compute_hil_voltage(PI, 0., 0., false, dt), 12.);
+            assert_eq!(ctrl.compute_hil_voltage(PI, 0., limit, false, dt), 0.);
+            assert_eq!(ctrl.compute_hil_voltage(PI, 0., -limit, false, dt), 0.);
+        }
+    }
+
+    #[test]
+    fn pfl_replays_pico_swing_and_approach() {
+        // Corrected angle (degrees), arm rate, estimated wheel rate, and the
+        // next requested volts from a successful Pico swing before slew/deadzone.
+        let samples = [
+            (178.594_f64, -1.1150, 20.004, 10.7904),
+            (175.693, 1.1928, 19.458, 8.9482),
+            (-57.217, 9.6452, 22.210, 12.0000),
+            (-50.537, 6.3969, 15.955, -0.1626),
+            (-25.137, 2.8441, -3.104, -2.8782),
+        ];
+        for mode in [
+            ControlMode::SwingUp,
+            ControlMode::EnergySwingUp,
+            ControlMode::SwingUpPid,
+            ControlMode::SwingUpLqr,
+        ] {
+            let mut ctrl = pfl_controller(mode);
+            for (angle, rate, wheel, expected) in samples {
+                let v = ctrl.compute_hil_voltage(angle.to_radians(), rate, wheel, false, 0.002);
+                assert!((v - expected).abs() < 0.02, "{mode:?} at {angle}°: {v}");
+            }
+        }
+    }
+
+    #[test]
+    fn pfl_hands_off_to_existing_balance_feedback() {
+        for (swing, balance) in [
+            (ControlMode::SwingUpLqr, ControlMode::Lqr),
+            (ControlMode::SwingUpPid, ControlMode::Pid),
+        ] {
+            let mut ctrl = pfl_controller(swing);
+            let mut reference = pfl_controller(balance);
+            let wheel = 4.0;
+            let expected = reference.compute_voltage(0.02, -0.1, 0.45 * wheel, 0.);
+            let captured = ctrl.compute_hil_voltage(0.02, -0.1, wheel, true, 0.002);
+            assert!((captured - expected).abs() < 1e-10);
+        }
+    }
 
     #[test]
     fn stillness_adjustment_yields_to_gravity_and_calibration() {

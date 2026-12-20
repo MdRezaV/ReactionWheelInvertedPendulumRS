@@ -242,6 +242,7 @@ pub struct SwingUpBalanceController {
     impulse_voltage: f64,
     pfl_startup_sign: f64,
     pfl_stall_ticks: usize,
+    hil_stall_s: f64,
     cached_sim_params: Option<SimulationParameters>,
     cached_eff: Option<EffectivePlant>,
 }
@@ -249,6 +250,8 @@ pub struct SwingUpBalanceController {
 impl SwingUpBalanceController {
     const PHI_DOT_EXCITATION_THRESHOLD: f64 = 0.5;
     const EXCITATION_FRACTION: f64 = 0.3;
+    // Start immediately on arming, then debounce subsequent bottom stalls.
+    const HIL_STALL_DELAY_S: f64 = 0.055;
 
     pub fn new(balance_mode: BalanceMode) -> Self {
         Self {
@@ -268,6 +271,7 @@ impl SwingUpBalanceController {
             impulse_voltage: 0.0,
             pfl_startup_sign: 1.0,
             pfl_stall_ticks: 0,
+            hil_stall_s: Self::HIL_STALL_DELAY_S,
             cached_sim_params: None,
             cached_eff: None,
         }
@@ -285,6 +289,7 @@ impl SwingUpBalanceController {
         self.impulse_voltage = 0.0;
         self.pfl_startup_sign = 1.0;
         self.pfl_stall_ticks = 0;
+        self.hil_stall_s = Self::HIL_STALL_DELAY_S;
         self.cached_sim_params = None;
         self.cached_eff = None;
     }
@@ -328,6 +333,74 @@ impl SwingUpBalanceController {
         ke + pe
     }
 
+    fn pfl_acceleration(sin_theta: f64, rate: f64, deficit: f64, ctrl: &ControlParameters) -> f64 {
+        ctrl.pfl_kd * rate * (0.25 + 0.75 * deficit) - ctrl.pfl_kp * sin_theta * (1.0 - deficit)
+    }
+
+    // Override only the physical swing and approach. The normal controller
+    // still handles capture, excess energy and close-range speed protection.
+    fn hil_pfl_voltage(
+        &mut self,
+        theta: f64,
+        rate: f64,
+        wheel: f64,
+        dt: f64,
+        sim: &SimulationParameters,
+        ctrl: &ControlParameters,
+    ) -> Option<f64> {
+        if self.balance_mode != BalanceMode::None && Self::is_near_upright(theta, rate, ctrl) {
+            return None;
+        }
+        if wheel.abs() >= ctrl.swing_up_max_wheel_speed {
+            return Some(0.0);
+        }
+        let q = self.ensure_derived(sim);
+        let j = q.m11 - q.m12;
+        let g = q.gravity_coeff * ctrl.hardware_lqr.gravity;
+        let max_v = sim.max_voltage;
+        let angle = theta.abs();
+
+        // The duty-based wheel estimate rises before the arm moves. Flipping
+        // on its magnitude every sample cancels the startup pulse. Use elapsed
+        // time and allow for the measured delay before retrying at a reversal.
+        if angle > PI - 0.18 && rate.abs() < 0.35 {
+            self.hil_stall_s += dt;
+            if self.hil_stall_s >= 0.160 {
+                self.pfl_startup_sign = -self.pfl_startup_sign;
+                self.hil_stall_s = 0.0;
+            }
+        } else {
+            self.hil_stall_s = 0.0;
+        }
+
+        let voltage = if self.hil_stall_s > Self::HIL_STALL_DELAY_S {
+            max_v * self.pfl_startup_sign
+        } else if angle > 0.35 && angle < 1.15 && theta * rate < 0.0 {
+            // A fixed speed cutoff brakes too early on the real climb. Track
+            // the coasting speed to upright, braking only above the target.
+            let coast = (2.0 * g * (1.0 - theta.cos()) / j).sqrt();
+            let error = 0.96 * coast + 0.10 - rate.abs();
+            theta.signum() * max_v * (error / 2.0).clamp(-1.0, 1.0)
+        } else {
+            let energy = self.compute_pendulum_energy(theta, rate, sim, ctrl);
+            if angle <= 1.0 || energy >= 0.0 {
+                return None;
+            }
+            let deficit = (-energy / (2.0 * g)).min(1.0);
+            let sin_theta = theta.sin();
+            let desired = Self::pfl_acceleration(sin_theta, rate, deficit, ctrl);
+            // The nominal voltage drops below breakaway after the first kick.
+            // On the Pico, add full drive at 20% of peak gravity torque and
+            // fade this boost as the remaining energy deficit falls below 40%.
+            let inverse = sin_theta - j / g * desired;
+            let boost = max_v / 0.20 * (deficit / 0.40).min(1.0);
+            let scale = q.r * g / (q.kt * q.n) + boost;
+            let bemf = clamp_voltage(q.ke * q.n * wheel, max_v);
+            clamp_voltage(bemf + scale * inverse, max_v)
+        };
+        Some(Self::taper_voltage(voltage, angle, wheel.abs(), ctrl))
+    }
+
     fn compute_pfl_voltage(
         &mut self,
         theta: f64,
@@ -358,8 +431,7 @@ impl SwingUpBalanceController {
         }
 
         let e_norm = (-e_pendulum / (2.0 * g_eff.abs().max(1e-6))).clamp(0.0, 1.0);
-        let theta_ddot_des = ctrl_params.pfl_kd * theta_dot * (0.25 + 0.75 * e_norm)
-            - ctrl_params.pfl_kp * sin_theta * (1.0 - e_norm);
+        let theta_ddot_des = Self::pfl_acceleration(sin_theta, theta_dot, e_norm, ctrl_params);
         if q.m12.abs() < 1e-12 {
             return 0.0;
         }
@@ -544,7 +616,7 @@ impl SwingUpBalanceController {
             return 0.0;
         }
 
-        let mut voltage = match ctrl_params.swing_up_method {
+        let voltage = match ctrl_params.swing_up_method {
             SwingUpMethod::Pfl => {
                 self.compute_pfl_voltage(theta, theta_dot, phi_dot, sim_params, ctrl_params)
             }
@@ -560,8 +632,19 @@ impl SwingUpBalanceController {
             }
         };
 
-        if theta.abs() < upright_thresh {
-            voltage *= theta.abs() / upright_thresh.max(1e-9);
+        Self::taper_voltage(voltage, theta.abs(), abs_phi_dot, ctrl_params)
+    }
+
+    fn taper_voltage(
+        mut voltage: f64,
+        angle: f64,
+        abs_phi_dot: f64,
+        ctrl_params: &ControlParameters,
+    ) -> f64 {
+        let upright_thresh = ctrl_params.upright_angle_threshold;
+        let max_wheel_speed = ctrl_params.swing_up_max_wheel_speed;
+        if angle < upright_thresh {
+            voltage *= angle / upright_thresh.max(1e-9);
         }
 
         let taper_threshold = 0.8 * max_wheel_speed;
@@ -701,6 +784,61 @@ impl ControllerManager {
             ControlMode::SwingUpPid => self.swing_up_pid.reset(),
             ControlMode::None | ControlMode::SlidingMode | ControlMode::Deadband => {}
         }
+    }
+
+    pub(crate) fn is_swing_up(&self) -> bool {
+        matches!(
+            self.mode,
+            ControlMode::EnergySwingUp
+                | ControlMode::SwingUp
+                | ControlMode::SwingUpLqr
+                | ControlMode::SwingUpPid
+        )
+    }
+
+    pub(crate) fn uses_pfl(&self) -> bool {
+        self.is_swing_up() && self.ctrl_params.swing_up_method == SwingUpMethod::Pfl
+    }
+
+    /// Hardware has an estimated wheel rate and no current measurement.
+    /// PFL needs the full estimate for back EMF throughout the swing. Keep
+    /// balance feedback scaling separate from the inverse motor model.
+    pub fn compute_hil_voltage(
+        &mut self,
+        theta: f64,
+        rate: f64,
+        wheel: f64,
+        in_upright: bool,
+        dt: f64,
+    ) -> f64 {
+        let pfl = self.uses_pfl();
+        if pfl {
+            let swing = match self.mode {
+                ControlMode::SwingUpLqr => &mut self.swing_up_lqr,
+                ControlMode::SwingUpPid => &mut self.swing_up_pid,
+                _ => &mut self.swing_up,
+            };
+            if let Some(v) =
+                swing.hil_pfl_voltage(theta, rate, wheel, dt, &self.sim_params, &self.ctrl_params)
+            {
+                return v;
+            }
+        }
+        let feedback = if self.mode == ControlMode::Deadband {
+            wheel
+        } else if in_upright {
+            let gain = if matches!(self.mode, ControlMode::Lqr | ControlMode::SwingUpLqr) {
+                self.ctrl_params.hardware_lqr.wheel
+            } else {
+                0.45
+            };
+            gain * wheel
+        } else if pfl || (self.mode == ControlMode::SwingUpLqr && theta.abs() < 0.85) {
+            wheel
+        } else {
+            0.0
+        };
+        self.compute_voltage(theta, rate, feedback, 0.0)
     }
 
     pub fn compute_voltage(
